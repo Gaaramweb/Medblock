@@ -1141,6 +1141,26 @@
   </div>
 </div>
 
+<div id="stuck-overlay" class="overlay hidden">
+  <div class="modal">
+    <div class="modal-emoji">🐝</div>
+    <h1>Нет ходов</h1>
+    <p>Остался бесплатный реролл или бустеры — примените их, чтобы продолжить раунд.</p>
+    <button id="stuck-finish-btn" class="secondary-btn">Завершить раунд</button>
+    <button id="stuck-use-btn" class="primary-btn">К полю</button>
+  </div>
+</div>
+
+<div id="restart-overlay" class="overlay hidden">
+  <div class="modal">
+    <div class="modal-emoji">🍯</div>
+    <h1>Начать заново?</h1>
+    <p>Вы получите заработанный мёд (<span id="restart-honey">0</span>&nbsp;🍯), но раунд не засчитается, а поле и очки сбросятся.</p>
+    <button id="restart-confirm-btn" class="secondary-btn">Начать заново</button>
+    <button id="restart-cancel-btn" class="primary-btn">Продолжить раунд</button>
+  </div>
+</div>
+
 <div id="gameover-overlay" class="overlay hidden">
   <div class="modal">
     <div class="modal-emoji">🍯</div>
@@ -1461,6 +1481,7 @@ function createDefaultState(now) {
     stats: { roundsPlayed: 0, bestScore: 0 },
     lastVisitTimestamp: now,
     seenWelcome: false,
+    round: null, // незаконченный раунд пазла, см. snapshotRound()
   };
 }
 
@@ -1955,6 +1976,7 @@ let gameBoard = createBoard(RADIUS);
 let trayPieces = [null, null, null];
 let roundHoney = 0, roundScore = 0, roundBestCombo = 0, roundLinesCleared = 0, roundComboCount = 0;
 let roundDoubleClaimed = false;
+let roundActive = false; // раунд на поле ещё не закончен
 let roundsSincePlatformAd = 0;
 let interstitialGap = 3; // re-rolled to 2 or 3 after every showing (nextInterstitialGap)
 let roundContinueUsed = false;
@@ -1973,6 +1995,7 @@ let canvas, gameArea, floatLayer, comboBanner, honeyCountEl, scoreCountEl,
     idleOverlay, idleModalEmojiEl, idleModalTitleEl, idleModalTextEl, idleClaimBtn,
     calendarOverlay, calendarSubEl, calendarGridEl, calendarCloseBtn,
     gameoverOverlay, apiaryBtn, doubleRewardBtn, boosterNoteEl, continueOverlay, continueWatchBtn, continueSkipBtn, warehouseBarEl, warehouseItemsEl, warehouseHintEl, resultHoney, resultScore, resultCombo, resultLines, recordNote,
+    stuckOverlay, stuckUseBtn, stuckFinishBtn, restartOverlay, restartHoneyEl, restartConfirmBtn, restartCancelBtn,
     levelNumEl, levelXpFillEl, levelPlaqueWrapEl, ratingValueEl, resHoneyEl, resHoneyGoalEl, resHoneyPlusBtn, resDiamondsEl, resPlusBtn, resTerritoryEl, resTerritoryPlusBtn,
     dailyChallengeBtnEl, dailyChallengeDotEl,
     calendarPanelV2El, calendarPanelDaysEl, navBadgeQuestsEl, navBadgeShopEl,
@@ -2327,8 +2350,9 @@ function useBoosterAt(type, q, r) {
   if (!applied) return false;
   gameState.boosters[type] -= 1;
   activeBooster = null;
-  saveGameState();
+  saveRound();
   renderBoosterBar();
+  checkForMoves();
   return true;
 }
 
@@ -2534,10 +2558,20 @@ function commitPlacement(slotIndex, shape, originQ, originR) {
   }
 
   if (trayPieces.every((p) => p === null)) dealNewBatch();
-  if (!anyPieceHasAMove(gameBoard, trayPieces)) {
-    if (!roundContinueUsed && Platform.canShowRewarded()) continueOverlay.classList.remove('hidden');
-    else triggerGameOver();
-  }
+  saveRound();
+  checkForMoves();
+}
+
+// Нет ходов: сначала даём применить бесплатный реролл и бустеры, и только потом реклама или конец раунда.
+function checkForMoves() {
+  if (!roundActive || anyPieceHasAMove(gameBoard, trayPieces)) return;
+  if (bonusRerollAvailable || BOOSTER_TYPES.some((t) => gameState.boosters[t] > 0)) stuckOverlay.classList.remove('hidden');
+  else endStuckRound();
+}
+
+function endStuckRound() {
+  if (!roundContinueUsed && Platform.canShowRewarded()) continueOverlay.classList.remove('hidden');
+  else triggerGameOver();
 }
 
 // Rewarded "continue": once per round the bees clear the middle and deal fresh pieces.
@@ -2546,10 +2580,13 @@ function applyContinueReward() {
   roundContinueUsed = true;
   applyBombAt(0, 0);
   dealNewBatch();
-  if (!anyPieceHasAMove(gameBoard, trayPieces)) triggerGameOver();
+  saveRound();
+  checkForMoves();
 }
 
 function triggerGameOver() {
+  roundActive = false;
+  gameState.round = null;
   gameState.honey += roundHoney;
   gameState.pollen += roundComboCount;
   updateQuestsProgress(gameState, { lines: roundLinesCleared, honey: roundHoney, combo: roundBestCombo, rounds: 1 });
@@ -2582,21 +2619,76 @@ function triggerGameOver() {
   gameoverOverlay.classList.remove('hidden');
 }
 
+// Незаконченный раунд лежит внутри общего сохранения, поэтому поле, бустеры и мёд не расходятся.
+function snapshotRound() {
+  return {
+    cells: gameBoard.cells.map((c) => {
+      const cell = gameBoard.map.get(cellKey(c.q, c.r));
+      return cell.occupied ? (cell.honey ? '2' : '1') : '0';
+    }).join(''),
+    tray: trayPieces.map((p) => p && [p.id, p.honeyIndex]),
+    honey: roundHoney, score: roundScore, bestCombo: roundBestCombo, lines: roundLinesCleared, combos: roundComboCount,
+    streak: roundClearStreak, reroll: bonusRerollAvailable, continueUsed: roundContinueUsed,
+  };
+}
+
+function isValidRound(r) {
+  return !!r && typeof r.cells === 'string' && r.cells.length === BOARD_CELLS.length && /^[012]+$/.test(r.cells)
+    && Array.isArray(r.tray) && r.tray.length === 3 && r.tray.some(Boolean)
+    && r.tray.every((p) => p === null || (Array.isArray(p) && SHAPE_BANK.some((s) => s.id === p[0])));
+}
+
+function saveRound() {
+  if (roundActive) gameState.round = snapshotRound();
+  saveGameState();
+}
+
+// Общая часть нового и продолженного раунда.
+function openRound() {
+  roundActive = true;
+  gameState.lastVisitTimestamp = Date.now();
+  clearFx = []; drag = null; snapBack = null;
+  activeBooster = null;
+  roundStartBest = sessionBest;
+  updateHud();
+  updateRerollButton();
+  renderBoosterBar();
+  Platform.gameplayStart();
+}
+
 function startPuzzleRound() {
   gameBoard = createBoard(RADIUS);
   roundHoney = 0; roundScore = 0; roundBestCombo = 0; roundLinesCleared = 0; roundComboCount = 0;
   roundClearStreak = 0;
   bonusRerollAvailable = false;
   roundContinueUsed = false;
-  gameState.lastVisitTimestamp = Date.now();
-  clearFx = []; drag = null; snapBack = null;
-  activeBooster = null;
-  roundStartBest = sessionBest;
   dealNewBatch();
-  updateHud();
-  updateRerollButton();
-  renderBoosterBar();
-  Platform.gameplayStart();
+  openRound();
+  saveRound();
+}
+
+// false — продолжать нечего.
+function resumePuzzleRound() {
+  const saved = gameState.round;
+  if (!isValidRound(saved)) return false;
+  gameBoard = createBoard(RADIUS);
+  gameBoard.cells.forEach((c, i) => {
+    const cell = gameBoard.map.get(cellKey(c.q, c.r));
+    cell.occupied = saved.cells[i] !== '0';
+    cell.honey = saved.cells[i] === '2';
+  });
+  trayPieces = saved.tray.map((p) => p && Object.assign({}, SHAPE_BANK.find((s) => s.id === p[0]), { honeyIndex: p[1] }));
+  roundHoney = Number(saved.honey) || 0;
+  roundScore = Number(saved.score) || 0;
+  roundBestCombo = Number(saved.bestCombo) || 0;
+  roundLinesCleared = Number(saved.lines) || 0;
+  roundComboCount = Number(saved.combos) || 0;
+  roundClearStreak = Number(saved.streak) || 0;
+  bonusRerollAvailable = !!saved.reroll;
+  roundContinueUsed = !!saved.continueUsed;
+  openRound();
+  checkForMoves();
+  return true;
 }
 
 function showScreen(name) {
@@ -2616,7 +2708,7 @@ function navigateTo(name) {
   else if (name === 'quests') renderQuestsScreen();
   else if (name === 'shop') renderShopScreen();
   else if (name === 'profile') renderProfileScreen();
-  else if (name === 'puzzle') startPuzzleRound();
+  else if (name === 'puzzle') { if (!resumePuzzleRound()) startPuzzleRound(); }
 }
 
 function updateAllCurrencyDisplays() {
@@ -3567,10 +3659,30 @@ function wireEconomyActions() {
     bonusRerollAvailable = false;
     dealNewBatch();
     updateRerollButton();
+    saveRound();
+    checkForMoves();
   });
 
   backToApiaryBtn.addEventListener('click', function () { navigateTo('apiary'); });
-  restartBtn.addEventListener('click', function () { startPuzzleRound(); });
+  restartBtn.addEventListener('click', function () {
+    if (!roundActive) return;
+    drag = null;
+    restartHoneyEl.textContent = roundHoney;
+    restartOverlay.classList.remove('hidden');
+  });
+  restartCancelBtn.addEventListener('click', function () { restartOverlay.classList.add('hidden'); });
+  // Мёд начисляется, но раунд не засчитывается: ни статистики, ни опыта, ни заданий.
+  restartConfirmBtn.addEventListener('click', function () {
+    restartOverlay.classList.add('hidden');
+    gameState.honey += roundHoney;
+    startPuzzleRound();
+  });
+
+  stuckUseBtn.addEventListener('click', function () { stuckOverlay.classList.add('hidden'); });
+  stuckFinishBtn.addEventListener('click', function () {
+    stuckOverlay.classList.add('hidden');
+    endStuckRound();
+  });
 
   startBtn.addEventListener('click', function () {
     welcomeOverlay.classList.add('hidden');
@@ -3687,6 +3799,13 @@ function cacheDom() {
   continueOverlay = document.getElementById('continue-overlay');
   continueWatchBtn = document.getElementById('continue-watch-btn');
   continueSkipBtn = document.getElementById('continue-skip-btn');
+  stuckOverlay = document.getElementById('stuck-overlay');
+  stuckUseBtn = document.getElementById('stuck-use-btn');
+  stuckFinishBtn = document.getElementById('stuck-finish-btn');
+  restartOverlay = document.getElementById('restart-overlay');
+  restartHoneyEl = document.getElementById('restart-honey');
+  restartConfirmBtn = document.getElementById('restart-confirm-btn');
+  restartCancelBtn = document.getElementById('restart-cancel-btn');
   warehouseBarEl = document.getElementById('warehouse-bar');
   warehouseItemsEl = document.getElementById('warehouse-items');
   warehouseHintEl = document.getElementById('warehouse-hint');
